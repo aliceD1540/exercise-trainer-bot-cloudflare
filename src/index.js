@@ -2,7 +2,13 @@ import { BlueskyUtil } from './bluesky-util.js';
 import { GoogleGenerativeAI, GoogleGenerativeAIResponseError } from '@google/generative-ai';
 import { PhotonImage, resize, SamplingFilter } from '@cf-wasm/photon';
 import { Buffer } from 'node:buffer';
-import { buildSimpleReplyPrompt, buildHistoryContext, buildEvaluationPrompt, buildReminderPrompt } from './prompts.js';
+import {
+	buildSimpleReplyPrompt,
+	buildHistoryContext,
+	buildEvaluationPrompt,
+	buildReminderPrompt,
+	buildWalkingPadEvaluationPrompt,
+} from './prompts.js';
 
 const PROCESSED_RECORD_RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 const PROCESSED_RECORD_LIMIT = 500;
@@ -16,6 +22,23 @@ const BSKY_POST_MAX_LENGTH = 300;
 const SIMPLE_REPLY_MAX_LENGTH = 50;
 // 休息日として扱い、継続が途切れないとみなす最大日数
 const MAX_REST_DAYS = 2;
+
+// 投稿の種類。継続日数・履歴は種類ごとに別のKVキーで管理する
+const POST_KIND_TRAINING = 'training';
+const POST_KIND_WALKINGPAD = 'walkingpad';
+const HISTORY_KEY_PREFIXES = {
+	[POST_KIND_TRAINING]: 'exercise_history_',
+	[POST_KIND_WALKINGPAD]: 'walkingpad_history_',
+};
+
+const TRAINING_HASHTAG = '#青空筋トレ部';
+const TRAINING_SEARCH_LIMIT = 20;
+const WALKINGPAD_HASHTAG = '#WalkingPad';
+// WalkingPadは1日1回（深夜2時）の自動投稿のため、クールダウン等で取りこぼしても拾えるよう固定幅で検索する
+const WALKINGPAD_SEARCH_WINDOW_MS = 48 * 60 * 60 * 1000;
+const WALKINGPAD_SEARCH_LIMIT = 5;
+// この歩数以上のWalkingPad記録のみ、リマインダーのタイマーをリセットする
+const WALKINGPAD_REMINDER_RESET_MIN_STEPS = 5000;
 
 class GeminiCooldownError extends Error {
 	constructor(cooldownUntil) {
@@ -124,6 +147,53 @@ function calculateConsecutiveDays(currentPostCreatedAt, lastTrainingDate, previo
 	return 1;
 }
 
+/**
+ * WalkingPadの自動投稿から記録を読み取る
+ * 例: 「歩数 8,421歩 ／ 距離 5.62km ／ 時間 1時間32分（2セッション）」
+ * @param {string} text 投稿テキスト
+ * @returns {{ steps: number|null, distanceKm: number|null, minutes: number|null, sessions: number|null }}
+ */
+function parseWalkingPadRecord(text) {
+	const toNumber = (value) => {
+		if (value === undefined) {
+			return null;
+		}
+		const number = Number(value.replace(/,/g, ''));
+		return Number.isFinite(number) ? number : null;
+	};
+
+	const stepsMatch = text.match(/歩数\s*([\d,]+)\s*歩/);
+	const distanceMatch = text.match(/距離\s*([\d.,]+)\s*km/i);
+	const timeMatch = text.match(/時間\s*((?:\d+\s*時間)?\s*(?:\d+\s*分)?\s*(?:\d+\s*秒)?)/);
+	const sessionsMatch = text.match(/(\d+)\s*セッション/);
+
+	let minutes = null;
+	if (timeMatch && /\d/.test(timeMatch[1])) {
+		const hours = Number(timeMatch[1].match(/(\d+)\s*時間/)?.[1] ?? 0);
+		const mins = Number(timeMatch[1].match(/(\d+)\s*分/)?.[1] ?? 0);
+		const secs = Number(timeMatch[1].match(/(\d+)\s*秒/)?.[1] ?? 0);
+		minutes = hours * 60 + mins + Math.round(secs / 60);
+	}
+
+	return {
+		steps: toNumber(stepsMatch?.[1]),
+		distanceKm: toNumber(distanceMatch?.[1]),
+		minutes,
+		sessions: toNumber(sessionsMatch?.[1]),
+	};
+}
+
+/**
+ * 運動記録日（YYYY-MM-DD）を曜日付きの表示用文字列に変換
+ * @param {string} exerciseDate YYYY-MM-DD形式の日付
+ * @returns {string} 例: 2026-12-10（木）
+ */
+function formatExerciseDateLabel(exerciseDate) {
+	const [year, month, day] = exerciseDate.split('-').map(Number);
+	const weekday = ['日', '月', '火', '水', '木', '金', '土'][new Date(Date.UTC(year, month - 1, day)).getUTCDay()];
+	return `${exerciseDate}（${weekday}）`;
+}
+
 export default {
 	async scheduled(event, env, ctx) {
 		try {
@@ -159,83 +229,59 @@ async function runScheduled(env, bsky) {
 
 	const now = new Date();
 	const lastEvaluationTime = await getLastEvaluationTime(env);
-	const since = lastEvaluationTime
+	const trainingSince = lastEvaluationTime
 		? new Date(lastEvaluationTime.getTime() - POST_SEARCH_OVERLAP_MS).toISOString()
 		: new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
 	const until = now.toISOString();
-
-	// 検索制限を削減してAPI呼び出しを軽量化
-	const posts = await bsky.searchPosts({
-		query: '#青空筋トレ部',
-		limit: 20,
-		author: env.CHECK_BSKY_DID,
-		since,
-		until,
-	});
-
-	if (!posts || !posts.data || !posts.data.posts || !Array.isArray(posts.data.posts)) {
-		await checkAndSendReminder(env, bsky, geminiState);
-		return;
-	}
 
 	// 処理済みポストのURIを取得
 	// ハッシュタグ付きのメンションは検索と通知の両方に現れるため、両方の記録を参照して二重返信を防ぐ
 	const processedPosts = await loadProcessedEntries('processed_posts', env);
 	const processedNotifications = await loadProcessedEntries('processed_notifications', env);
 
+	// 検索制限を削減してAPI呼び出しを軽量化
+	const searchTargets = [
+		{ kind: POST_KIND_TRAINING, query: TRAINING_HASHTAG, limit: TRAINING_SEARCH_LIMIT, since: trainingSince },
+		{
+			kind: POST_KIND_WALKINGPAD,
+			query: WALKINGPAD_HASHTAG,
+			limit: WALKINGPAD_SEARCH_LIMIT,
+			since: new Date(now.getTime() - WALKINGPAD_SEARCH_WINDOW_MS).toISOString(),
+		},
+	];
+
+	// リマインダーのタイマーをリセットする投稿のうち最新の投稿時刻
 	let latestPostTime = null;
 
-	// ハッシュタグ付き投稿の処理
-
-	for (const post of posts.data.posts) {
-		// 既に処理済みのポストはスキップ
-		if (processedPosts.uris.has(post.uri) || processedNotifications.uris.has(post.uri)) {
-			continue;
+	for (const target of searchTargets) {
+		if (isGeminiCooldownActive(geminiState)) {
+			break;
 		}
 
-		try {
-			const postData = {
-				text: post.record.text,
-				created_at: post.record.createdAt,
-				author: post.author.did,
-				uri: post.uri,
-				images: extractImageUrls(post.embed),
-			};
+		const posts = await bsky.searchPosts({
+			query: target.query,
+			limit: target.limit,
+			author: env.CHECK_BSKY_DID,
+			since: target.since,
+			until,
+		});
 
-			let result;
-			try {
-				result = await analyzeWithGemini(postData, env, geminiState);
-			} catch (error) {
-				if (error instanceof GeminiCooldownError) {
-					break;
-				}
-				if (error instanceof GeminiPostError) {
-					// 再試行しても成功しないため処理済みとして諦める
-					markProcessedEntry(processedPosts, post.uri);
-				}
-				throw error;
-			}
-
-			await bsky.postReply(result.text, post.uri, post.cid);
-
-			// 返信に成功してから履歴を保存する
-			await saveExerciseHistory(postData.author, result.history, env);
-
-			// 処理完了後、KVに記録
-			markProcessedEntry(processedPosts, post.uri);
-
-			// 最新の投稿時刻を記録
-			const postTime = new Date(postData.created_at);
-			if (!latestPostTime || postTime > latestPostTime) {
-				latestPostTime = postTime;
-			}
-		} catch (error) {
-			console.error('Error processing post:', error.message);
+		const postTime = await processHashtagPosts(
+			posts?.data?.posts ?? [],
+			target.kind,
+			env,
+			bsky,
+			geminiState,
+			processedPosts,
+			processedNotifications
+		);
+		if (postTime && (!latestPostTime || postTime > latestPostTime)) {
+			latestPostTime = postTime;
 		}
 	}
 
-
-	if (latestPostTime) {
+	// 検索の重複期間に含まれる古い投稿で最終評価時刻を巻き戻さないようにする
+	if (latestPostTime && (!lastEvaluationTime || latestPostTime > lastEvaluationTime)) {
 		await updateLastEvaluationTime(latestPostTime.toISOString(), env);
 	}
 
@@ -250,7 +296,75 @@ async function runScheduled(env, bsky) {
 	await checkAndSendReminder(env, bsky, geminiState);
 }
 
-async function analyzeWithGemini(postData, env, geminiState, isSimpleReply = false) {
+/**
+ * ハッシュタグ検索でヒットした投稿を評価して返信する
+ * @returns {Promise<Date|null>} リマインダーのタイマーをリセットする投稿のうち最新の投稿時刻
+ */
+async function processHashtagPosts(posts, kind, env, bsky, geminiState, processedPosts, processedNotifications) {
+	let latestPostTime = null;
+
+	for (const post of posts) {
+		// 既に処理済みのポストはスキップ
+		if (processedPosts.uris.has(post.uri) || processedNotifications.uris.has(post.uri)) {
+			continue;
+		}
+
+		try {
+			const postData = {
+				text: post.record.text,
+				created_at: post.record.createdAt,
+				author: post.author.did,
+				uri: post.uri,
+				images: extractImageUrls(post.embed),
+			};
+
+			if (kind === POST_KIND_WALKINGPAD) {
+				postData.walkingPadRecord = parseWalkingPadRecord(postData.text);
+				if (postData.walkingPadRecord.steps === null) {
+					console.warn(JSON.stringify({ message: 'Could not parse WalkingPad steps', postUri: post.uri }));
+				}
+			}
+
+			let result;
+			try {
+				result = await analyzeWithGemini(postData, env, geminiState, { kind });
+			} catch (error) {
+				if (error instanceof GeminiCooldownError) {
+					break;
+				}
+				if (error instanceof GeminiPostError) {
+					// 再試行しても成功しないため処理済みとして諦める
+					markProcessedEntry(processedPosts, post.uri);
+				}
+				throw error;
+			}
+
+			await bsky.postReply(result.text, post.uri, post.cid);
+
+			// 返信に成功してから履歴を保存する
+			await saveExerciseHistory(postData.author, result.history, env, kind);
+
+			// 処理完了後、KVに記録
+			markProcessedEntry(processedPosts, post.uri);
+
+			// WalkingPadは一定以上歩いた日のみリマインダーのタイマーをリセットする
+			const resetsReminder = kind !== POST_KIND_WALKINGPAD
+				|| (postData.walkingPadRecord.steps ?? 0) >= WALKINGPAD_REMINDER_RESET_MIN_STEPS;
+			if (resetsReminder) {
+				const postTime = new Date(postData.created_at);
+				if (!latestPostTime || postTime > latestPostTime) {
+					latestPostTime = postTime;
+				}
+			}
+		} catch (error) {
+			console.error('Error processing post:', error.message);
+		}
+	}
+
+	return latestPostTime;
+}
+
+async function analyzeWithGemini(postData, env, geminiState, { isSimpleReply = false, kind = POST_KIND_TRAINING } = {}) {
 	assertGeminiAvailable(geminiState, {
 		scope: isSimpleReply ? 'simple-reply' : 'post-evaluation',
 		postUri: postData.uri,
@@ -285,7 +399,7 @@ async function analyzeWithGemini(postData, env, geminiState, isSimpleReply = fal
 	} else {
 		// 通常の評価の場合は履歴情報を取得してプロンプトに含める
 		shouldSaveHistory = true;
-		const history = await getExerciseHistory(postData.author, env);
+		const history = await getExerciseHistory(postData.author, env, kind);
 		
 		// 投稿日時から継続日数を計算
 		const consecutiveDays = calculateConsecutiveDays(
@@ -302,7 +416,17 @@ async function analyzeWithGemini(postData, env, geminiState, isSimpleReply = fal
 		const jstPostDate = new Date(postDate.getTime() + 9 * 60 * 60 * 1000);
 		postData.calculatedExerciseDate = getExerciseDate(jstPostDate);
 		const historyContext = buildHistoryContext(history, consecutiveDays);
-		prompt = buildEvaluationPrompt(postData.text, formattedTime, timeOfDay, historyContext);
+		if (kind === POST_KIND_WALKINGPAD) {
+			// 深夜の自動投稿のため、現在の時間帯ではなく記録日を振り返る形で評価する
+			prompt = buildWalkingPadEvaluationPrompt(
+				postData.text,
+				formatExerciseDateLabel(postData.calculatedExerciseDate),
+				postData.walkingPadRecord,
+				historyContext
+			);
+		} else {
+			prompt = buildEvaluationPrompt(postData.text, formattedTime, timeOfDay, historyContext);
+		}
 	}
 
 	// 画像がある場合は画像も含めて送信
@@ -942,7 +1066,7 @@ async function handleNotifications(env, bsky, geminiState, processedPosts, proce
 				let result;
 				try {
 					// ボットへのリプライ（会話の続き）なら簡単な返答、初回のメンションなら通常の評価
-					result = await analyzeWithGemini(postData, env, geminiState, isReplyToBot);
+					result = await analyzeWithGemini(postData, env, geminiState, { isSimpleReply: isReplyToBot });
 				} catch (error) {
 					if (error instanceof GeminiCooldownError) {
 						break;
@@ -977,9 +1101,9 @@ async function handleNotifications(env, bsky, geminiState, processedPosts, proce
 }
 
 // ユーザーの運動履歴を取得
-async function getExerciseHistory(did, env) {
+async function getExerciseHistory(did, env, kind = POST_KIND_TRAINING) {
 	try {
-		const key = `exercise_history_${did}`;
+		const key = `${HISTORY_KEY_PREFIXES[kind]}${did}`;
 		const historyData = await env.EXERCISE_TRAINER_SESSIONS.get(key);
 		
 		if (historyData) {
@@ -1002,13 +1126,13 @@ async function getExerciseHistory(did, env) {
 	}
 }
 
-async function saveExerciseHistory(did, history, env) {
+async function saveExerciseHistory(did, history, env, kind = POST_KIND_TRAINING) {
 	// 簡単な返答など、保存すべき履歴がない場合は何もしない
 	if (!history) {
 		return;
 	}
 	try {
-		const key = `exercise_history_${did}`;
+		const key = `${HISTORY_KEY_PREFIXES[kind]}${did}`;
 		await env.EXERCISE_TRAINER_SESSIONS.put(key, JSON.stringify(history));
 	} catch (error) {
 		console.error('Error saving exercise history:', error.message);
